@@ -88,6 +88,14 @@ class PatientSetupPresenter:
         self._api.set_bearer_token(None)
         self._user_id = None
 
+    def open_local_database(self) -> LocalDatabase:
+        if self._user_id is None:
+            raise ClientError(ErrorKind.UNAUTHORIZED, "Sign in to open the patient profile.")
+        return self._open_database(self._user_id)
+
+    def _open_database(self, user_id: UUID) -> LocalDatabase:
+        return LocalDatabase(self._account_root / str(user_id) / "caresaar_local.db")
+
     def _save_profile(self, user_id: UUID, remote_patient: RemotePatient) -> HomeSummary:
         if remote_patient.owner_user_id != str(user_id):
             raise ClientError(ErrorKind.SERVER_ERROR, "The profile account did not match.")
@@ -101,8 +109,7 @@ class PatientSetupPresenter:
         except ValueError:
             raise ClientError(ErrorKind.SERVER_ERROR, "The profile response was invalid.") from None
         try:
-            path = self._account_root / str(user_id) / "caresaar_local.db"
-            with closing(LocalDatabase(path)) as db:
+            with closing(self._open_database(user_id)) as db:
                 db.upsert_patient(profile)
                 return HomePresenter(db).load_summary()
         except (OSError, SQLiteError):

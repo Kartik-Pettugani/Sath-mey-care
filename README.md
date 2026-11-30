@@ -48,7 +48,7 @@ Run the desktop client shell:
 
 ## Android foundation
 
-The Android home screen opens in English or Hindi. Use **Set up profile** to sign in or create a Supabase email/password account. If the project requires email confirmation, open the confirmation link and return to Caresaar to sign in. After sign-in, save the patient profile. The phone uses the backend's patient ID and stores the profile in app-private SQLite for that account. Sign in again after fully closing the app or when the session expires.
+The Android home screen opens in English or Hindi. Use **Sign in** to open the account screen, then choose **Create account** if you need a Supabase email/password account. If the project requires email confirmation, open the confirmation link and return to Caresaar to sign in. After sign-in, save the patient profile. The phone uses the backend's patient ID and stores the profile in app-private SQLite for that account. Sign in again after fully closing the app or when the session expires.
 
 For account access, configure the backend with `AUTH_MODE=supabase`, `SUPABASE_URL`, and `SUPABASE_PUBLISHABLE_KEY`, then expose it over HTTPS. Supply its public HTTPS origin in `client/assets/backend-url.txt` before building the APK. The file is gitignored and should contain only the origin, such as `https://care.example.com`. The app shows an unavailable state when the origin is absent. Enable email sign-up in Supabase Auth to allow first-time users to register.
 
@@ -61,9 +61,17 @@ From the repository root on Linux, install the Android build extra and build a t
 .venv/bin/flet build apk client --arch arm64-v8a --python-version 3.12
 ```
 
-Flet prompts for the Flutter SDK, JDK, and Android SDK on the first build. The APK is written to `client/build/apk/caresaar.apk`. To test on a USB-debugging-enabled phone, run `adb devices`, then `adb install -r client/build/apk/caresaar.apk`. Open **Caresaar** and choose **Set up profile**. With a configured backend, sign in, save the profile, and verify that the same profile appears after signing out and back in.
+Flet prompts for the Flutter SDK, JDK, and Android SDK on the first build. The APK is written to `client/build/apk/caresaar.apk`. To test on a USB-debugging-enabled phone, run `adb devices`, then `adb install -r client/build/apk/caresaar.apk`. Open **Caresaar** and choose **Sign in**. With a configured backend, sign in, save the profile, and verify that the same profile appears after signing out and back in.
 
 On WSL, Windows `adb.exe` can install the APK on a phone connected to Windows. Use the APK's Windows path from `wslpath -w client/build/apk/caresaar.apk`.
+
+### Android prescription review handoff
+
+After saving a reviewed transcript, the recording flow opens `await page.push_route(prescription_review_route(consultation_id))`. Import `prescription_review_route` from `caresaar.feature.prescriptionreview.android_view` and pass the consultation UUID returned by the API. The signed-in Android shell mounts the review using that account's private SQLite database.
+
+The reminder integration can pass an async `on_schedules_saved(schedule_ids)` handler to `show_home`. The handler receives a tuple of schedule IDs only after the approval response and the SQLite transaction succeed. The approval screen supports fixed daily times and requires the user to review a start date and inclusive last day. It can fill the last day from an explicitly extracted duration once the user enters a start date.
+
+On a phone, check sign-in and medicine review at a large Android font size and with TalkBack. Verify that the English and Hindi screens scroll, controls and errors are announced, and the date and time pickers work with both languages.
 
 ## Database migrations
 
