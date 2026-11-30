@@ -8,3 +8,4 @@ Accepted records:
 
 - [0001-python-project-structure.md](0001-python-project-structure.md) — Python packages replace the Java source tree and the Node.js backend layout.
 - [0002-client-ui-and-auth-foundation.md](0002-client-ui-and-auth-foundation.md) — Pure-Python SQLite/domain core, zero-dependency Tkinter Foundation shell, and Supabase JWT / dev-local auth boundary.
+- [0003-android-foundation.md](0003-android-foundation.md) — Flet for Python UI and Android packaging.

@@ -28,6 +28,17 @@ from caresaar_api.services.transcription.transcription_service import Transcript
 logger = logging.getLogger("caresaar_api.consultations")
 
 
+def _to_patient_response(record: PatientRecord) -> PatientResponse:
+    return PatientResponse(
+        id=record.id,  # type: ignore[arg-type]
+        owner_user_id=record.owner_user_id,
+        display_name=record.display_name,
+        preferred_language=record.preferred_language,
+        timezone=record.timezone,
+        created_at=record.created_at,
+    )
+
+
 def _to_consultation_response(record: ConsultationRecord) -> ConsultationResponse:
     return ConsultationResponse(
         id=record.id,  # type: ignore[arg-type]
@@ -72,21 +83,21 @@ class ConsultationController:
         self._transcription = transcription_service
         self._settings = settings
 
-    def create_patient(self, body: PatientCreate, actor: AuthenticatedActor) -> PatientResponse:
+    def create_patient(
+        self, body: PatientCreate, actor: AuthenticatedActor, *, only_if_missing: bool = False
+    ) -> PatientResponse:
         rec: PatientRecord = self._repo.create_patient(
             owner_user_id=actor.user_id,
             display_name=body.display_name,
             preferred_language=body.preferred_language,
             timezone_name=body.timezone,
+            only_if_missing=only_if_missing,
         )
-        return PatientResponse(
-            id=rec.id,  # type: ignore[arg-type]
-            owner_user_id=rec.owner_user_id,
-            display_name=rec.display_name,
-            preferred_language=rec.preferred_language,
-            timezone=rec.timezone,
-            created_at=rec.created_at,
-        )
+        return _to_patient_response(rec)
+
+    def get_primary_patient(self, actor: AuthenticatedActor) -> PatientResponse | None:
+        record = self._repo.get_primary_patient(actor.user_id)
+        return _to_patient_response(record) if record is not None else None
 
     def create_consultation(
         self,

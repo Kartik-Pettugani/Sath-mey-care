@@ -8,6 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+import httpx
 from dotenv import load_dotenv
 
 AppEnv = Literal["development", "staging", "production"]
@@ -62,6 +63,7 @@ class Settings:
     supabase_url: str = ""
     supabase_anon_key: str = field(default="", repr=False)
     supabase_service_role_key: str = field(default="", repr=False)
+    supabase_auth_redirect_url: str = ""
 
     google_cloud_project_id: str = ""
     google_application_credentials: str = field(default="", repr=False)
@@ -82,6 +84,25 @@ class Settings:
     medicine_search_provider: str = "DEMO"
     medicine_search_api_key: str = field(default="", repr=False)
     audio_storage_bucket: str = ""
+
+    def __post_init__(self) -> None:
+        redirect = self.supabase_auth_redirect_url
+        if not redirect:
+            return
+        message = (
+            "SUPABASE_AUTH_REDIRECT_URL must be an HTTPS URL without credentials, query, or fragment"
+        )
+        try:
+            url = httpx.URL(redirect)
+        except httpx.InvalidURL:
+            raise ValueError(message) from None
+        if (
+            url.scheme != "https"
+            or not url.host
+            or url.userinfo
+            or any(character in redirect for character in "?#")
+        ):
+            raise ValueError(message)
 
     def integration_readiness(self) -> dict[str, str]:
         """Return safe configuration status labels without leaking secret values."""
@@ -151,6 +172,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         supabase_url=_clean_env("SUPABASE_URL"),
         supabase_anon_key=supabase_anon,
         supabase_service_role_key=supabase_service,
+        supabase_auth_redirect_url=_clean_env("SUPABASE_AUTH_REDIRECT_URL"),
         google_cloud_project_id=_clean_env("GOOGLE_CLOUD_PROJECT_ID"),
         google_application_credentials=creds_path,
         google_stt_language_codes=_parse_language_codes(

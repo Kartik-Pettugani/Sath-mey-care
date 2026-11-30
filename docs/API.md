@@ -20,6 +20,11 @@ All error responses use a consistent JSON shape without leaking raw upstream sec
 | Method | Path | Purpose | Status |
 |---|---|---|---|
 | GET | `/health` | Liveness/readiness check without exposing secrets | Implemented (Phase 1) |
+| POST | `/api/v1/auth/sign-up` | Create an email/password account through Supabase Auth | Requires Supabase Auth configuration |
+| POST | `/api/v1/auth/sign-in` | Exchange email and password through Supabase Auth | Requires Supabase Auth configuration |
+| GET | `/api/v1/auth/confirmed` | Show browser instructions to return to the app after opening a confirmation link | Public HTTPS landing page |
+| GET | `/api/v1/patients/me` | Return the caller's primary patient profile or JSON `null` | Implemented |
+| POST | `/api/v1/patients/me` | Create the caller's primary profile once or return the existing profile | Implemented |
 | POST | `/api/v1/patients` | Create patient profile owned by authenticated caller | Implemented (Phase 2) |
 | POST | `/api/v1/consultations` | Create consultation metadata | Implemented (Phase 2) |
 | POST | `/api/v1/consultations/:id/audio` | Upload audio securely (max 10 MB, WAV <= 60s sync limit) | Implemented (Phase 2) |
@@ -40,3 +45,7 @@ All error responses use a consistent JSON shape without leaking raw upstream sec
 | GET | `/api/v1/patients/:id/notifications` | Retrieve caregiver notification attempt statuses | Implemented (Phase 7) |
 | POST | `/api/v1/caregivers/whatsapp-test` | Development-only test after authorization | Implemented (Phase 7) |
 | GET/POST | `/api/v1/webhooks/whatsapp` | Meta WhatsApp webhook verification & delivery status callbacks | Implemented (Phase 7) |
+
+The Android sign-up and sign-in requests take `email` and `password`. A session contains `user_id` and `access_token`, and both endpoints use `Cache-Control: no-store`. Sign-up returns JSON `null` when Supabase accepts the request without starting a session. The app then prompts the user to check their email for confirmation before signing in. When `SUPABASE_AUTH_REDIRECT_URL` is configured, the backend supplies it to Supabase on sign-up as `redirect_to`. Supabase must allow the exact URL. The public landing page gives sign-in instructions and clears callback values in the browser. Confirmation status is determined by Supabase during sign-in.
+
+The app sends the access token as a bearer token to the patient endpoints. `POST /api/v1/patients/me` accepts the same fields as `POST /api/v1/patients`. Both `/patients/me` methods look up the authenticated user's own profile. If the user already owns multiple profiles, they return the earliest one.

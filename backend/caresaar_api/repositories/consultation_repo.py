@@ -156,6 +156,7 @@ CREATE TABLE IF NOT EXISTS patients (
     timezone TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_patients_owner ON patients(owner_user_id, created_at, id);
 
 CREATE TABLE IF NOT EXISTS caregivers (
     id TEXT PRIMARY KEY,
@@ -309,14 +310,17 @@ class BackendStateRepository:
         display_name: str,
         preferred_language: LanguageCode,
         timezone_name: str,
+        *,
+        only_if_missing: bool = False,
     ) -> PatientRecord:
         patient_id = str(uuid4())
         now = datetime.now(UTC)
         with self._conn:
-            self._conn.execute(
+            cursor = self._conn.execute(
                 """
                 INSERT INTO patients (id, owner_user_id, display_name, preferred_language, timezone, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                SELECT ?, ?, ?, ?, ?, ?
+                WHERE ? = 0 OR NOT EXISTS (SELECT 1 FROM patients WHERE owner_user_id = ?)
                 """,
                 (
                     patient_id,
@@ -325,8 +329,15 @@ class BackendStateRepository:
                     preferred_language.value,
                     timezone_name,
                     now.isoformat(),
+                    int(only_if_missing),
+                    owner_user_id,
                 ),
             )
+            if cursor.rowcount == 0:
+                existing = self.get_primary_patient(owner_user_id)
+                if existing is None:
+                    raise RuntimeError("Patient profile not found after setup.")
+                return existing
         return PatientRecord(
             id=patient_id,
             owner_user_id=owner_user_id,
@@ -335,6 +346,13 @@ class BackendStateRepository:
             timezone=timezone_name,
             created_at=now,
         )
+
+    def get_primary_patient(self, owner_user_id: str) -> PatientRecord | None:
+        row = self._conn.execute(
+            "SELECT * FROM patients WHERE owner_user_id = ? ORDER BY created_at, id LIMIT 1",
+            (owner_user_id,),
+        ).fetchone()
+        return self._row_to_patient(row) if row is not None else None
 
     def assert_patient_access(self, patient_id: str, actor_user_id: str) -> PatientRecord:
         row = self._conn.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()

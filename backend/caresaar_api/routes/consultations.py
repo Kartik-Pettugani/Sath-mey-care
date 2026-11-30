@@ -36,6 +36,23 @@ async def create_patient(
     return controller.create_patient(body, actor)
 
 
+@router.get("/patients/me", response_model=PatientResponse | None)
+async def get_primary_patient(
+    actor: Annotated[AuthenticatedActor, Depends(require_authenticated_actor)],
+    controller: Annotated[ConsultationController, Depends(get_consultation_controller)],
+) -> PatientResponse | None:
+    return controller.get_primary_patient(actor)
+
+
+@router.post("/patients/me", response_model=PatientResponse)
+async def set_up_patient(
+    body: PatientCreate,
+    actor: Annotated[AuthenticatedActor, Depends(require_authenticated_actor)],
+    controller: Annotated[ConsultationController, Depends(get_consultation_controller)],
+) -> PatientResponse:
+    return controller.create_patient(body, actor, only_if_missing=True)
+
+
 @router.post(
     "/consultations",
     response_model=ConsultationResponse,

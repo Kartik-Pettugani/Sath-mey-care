@@ -5,9 +5,10 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
 
 from caresaar.core.error.errors import ClientError, ErrorKind
 
@@ -29,6 +30,11 @@ class RemotePatient(BaseModel):
     preferred_language: str
     timezone: str
     created_at: datetime
+
+
+class RemoteSession(BaseModel):
+    user_id: UUID
+    access_token: str = Field(min_length=1, repr=False)
 
 
 class RemoteConsultation(BaseModel):
@@ -228,10 +234,11 @@ class CaresaarApiClient:
         message = f"Backend returned status {response.status_code}."
         try:
             payload: dict[str, Any] = response.json()
-            if isinstance(payload.get("message"), str):
-                message = payload["message"]
-            if isinstance(payload.get("diagnostic_id"), str):
-                diagnostic_id = payload["diagnostic_id"]
+            if isinstance(payload, dict):
+                if isinstance(payload.get("message"), str):
+                    message = payload["message"]
+                if isinstance(payload.get("diagnostic_id"), str):
+                    diagnostic_id = payload["diagnostic_id"]
         except ValueError:
             pass
 
@@ -261,6 +268,49 @@ class CaresaarApiClient:
         """Query GET /health to verify backend reachability and readiness."""
         response = self._request("GET", "/health")
         return BackendHealth.model_validate(response.json())
+
+    def sign_in(self, email: str, password: str) -> RemoteSession:
+        response = self._request(
+            "POST", "/api/v1/auth/sign-in", json={"email": email, "password": password}
+        )
+        try:
+            return RemoteSession.model_validate_json(response.content)
+        except ValidationError:
+            raise ClientError(ErrorKind.SERVER_ERROR, "The sign-in response was invalid.") from None
+
+    def sign_up(self, email: str, password: str) -> RemoteSession | None:
+        response = self._request(
+            "POST", "/api/v1/auth/sign-up", json={"email": email, "password": password}
+        )
+        try:
+            payload = response.json()
+            return RemoteSession.model_validate(payload) if payload is not None else None
+        except ValueError:
+            raise ClientError(ErrorKind.SERVER_ERROR, "The sign-up response was invalid.") from None
+
+    def get_primary_patient(self) -> RemotePatient | None:
+        response = self._request("GET", "/api/v1/patients/me")
+        try:
+            payload = response.json()
+            return RemotePatient.model_validate(payload) if payload is not None else None
+        except ValueError:
+            raise ClientError(ErrorKind.SERVER_ERROR, "The profile could not be loaded.") from None
+
+    def set_up_primary_patient(
+        self, display_name: str, preferred_language: str, timezone_name: str
+    ) -> RemotePatient:
+        response = self._request(
+            "POST", "/api/v1/patients/me",
+            json={
+                "display_name": display_name,
+                "preferred_language": preferred_language,
+                "timezone": timezone_name,
+            },
+        )
+        try:
+            return RemotePatient.model_validate_json(response.content)
+        except ValidationError:
+            raise ClientError(ErrorKind.SERVER_ERROR, "The profile response was invalid.") from None
 
     def create_patient(
         self,
