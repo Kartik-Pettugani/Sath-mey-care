@@ -1,0 +1,1418 @@
+"""Backend SQLite state store for patients, consultations, prescriptions, and audit logs."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from fastapi import HTTPException, status
+
+from caresaar_api.schemas.contracts import (
+    CaregiverCreate,
+    EscalationStatus,
+    ExtractionPayload,
+    LanguageCode,
+    PrescriptionConfirmRequest,
+    PrescriptionStatus,
+    ReminderEventSyncItem,
+    ReminderStatus,
+    ReviewStatus,
+    TranscriptionStatus,
+)
+
+
+@dataclass(frozen=True)
+class PatientRecord:
+    id: str
+    owner_user_id: str
+    display_name: str
+    preferred_language: LanguageCode
+    timezone: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class ConsultationRecord:
+    id: str
+    patient_id: str
+    language_hint: str
+    storage_key: str | None
+    audio_encoding: str | None
+    audio_sample_rate_hz: int | None
+    audio_duration_seconds: float | None
+    transcript_text: str | None
+    detected_language: str | None
+    transcription_status: TranscriptionStatus
+    edited_by_user: bool
+    error_code: str | None
+    error_message: str | None
+    recorded_at: datetime | None
+    retention_delete_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class PrescriptionExtractionRecord:
+    prescription_id: str
+    consultation_id: str
+    patient_id: str
+    status: PrescriptionStatus
+    provider_name: str
+    model_name: str
+    schema_version: str
+    payload: ExtractionPayload
+    medication_ids: tuple[str, ...]
+    confirmed_by: str | None
+    confirmed_at: datetime | None
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class ConfirmedScheduleRecord:
+    id: str
+    medication_id: str
+    patient_id: str
+    prescription_id: str
+    name: str
+    strength: str | None
+    formulation: str | None
+    dose_instruction: str | None
+    frequency: str
+    local_times: tuple[str, ...]
+    food_instruction: str | None
+    timezone: str
+    is_active: bool
+    schedule_version: int
+    confirmed_at: datetime
+
+
+@dataclass(frozen=True)
+class AuditEventRecord:
+    id: str
+    patient_id: str
+    actor_id: str
+    entity_type: str
+    entity_id: str
+    action: str
+    before_data: dict[str, Any] | None
+    after_data: dict[str, Any] | None
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class ReminderEventRecord:
+    id: str
+    patient_id: str
+    schedule_id: str
+    scheduled_at_utc: datetime
+    scheduled_local_time: str
+    status: ReminderStatus
+    acknowledged_at: datetime | None
+    snoozed_until: datetime | None
+    unconfirmed_at: datetime | None
+    escalation_status: EscalationStatus
+    idempotency_key: str
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class CaregiverRecord:
+    id: str
+    patient_id: str
+    display_name: str
+    phone_e164: str
+    is_primary: bool
+    whatsapp_opt_in_at: datetime | None
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class NotificationAttemptRecord:
+    id: str
+    reminder_event_id: str
+    channel: str
+    provider_message_id: str | None
+    request_status: str
+    delivery_status: str | None
+    attempted_at: datetime
+    error_code: str | None
+    idempotency_key: str
+
+
+_BACKEND_SCHEMA = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS patients (
+    id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    preferred_language TEXT NOT NULL,
+    timezone TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS caregivers (
+    id TEXT PRIMARY KEY,
+    patient_id TEXT NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+    caregiver_user_id TEXT,
+    display_name TEXT NOT NULL,
+    phone_e164 TEXT NOT NULL,
+    is_primary INTEGER NOT NULL DEFAULT 1,
+    whatsapp_opt_in_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS consultations (
+    id TEXT PRIMARY KEY,
+    patient_id TEXT NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+    language_hint TEXT NOT NULL,
+    storage_key TEXT,
+    audio_encoding TEXT,
+    audio_sample_rate_hz INTEGER,
+    audio_duration_seconds REAL,
+    transcript_text TEXT,
+    detected_language TEXT,
+    transcription_status TEXT NOT NULL,
+    edited_by_user INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT,
+    error_message TEXT,
+    recorded_at TEXT,
+    retention_delete_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS prescriptions (
+    id TEXT PRIMARY KEY,
+    patient_id TEXT NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+    consultation_id TEXT NOT NULL REFERENCES consultations(id) ON DELETE CASCADE,
+    status TEXT NOT NULL,
+    provider_name TEXT NOT NULL DEFAULT '',
+    model_name TEXT NOT NULL DEFAULT '',
+    schema_version TEXT NOT NULL DEFAULT '1.0',
+    extraction_json TEXT,
+    confirmed_by TEXT,
+    confirmed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS medications (
+    id TEXT PRIMARY KEY,
+    patient_id TEXT NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+    prescription_id TEXT NOT NULL REFERENCES prescriptions(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    brand_name TEXT,
+    generic_name TEXT,
+    strength TEXT,
+    formulation TEXT,
+    dose_instruction TEXT,
+    source_quote TEXT NOT NULL DEFAULT '',
+    extraction_confidence REAL,
+    review_status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS medication_schedules (
+    id TEXT PRIMARY KEY,
+    medication_id TEXT NOT NULL REFERENCES medications(id) ON DELETE CASCADE,
+    patient_id TEXT NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+    prescription_id TEXT NOT NULL REFERENCES prescriptions(id) ON DELETE CASCADE,
+    frequency TEXT NOT NULL,
+    local_times_json TEXT NOT NULL,
+    food_instruction TEXT,
+    start_date TEXT,
+    end_date TEXT,
+    timezone TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    confirmed_at TEXT,
+    schedule_version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_events (
+    id TEXT PRIMARY KEY,
+    patient_id TEXT NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+    actor_id TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    before_json TEXT,
+    after_json TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reminder_events (
+    id TEXT PRIMARY KEY,
+    patient_id TEXT NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+    schedule_id TEXT NOT NULL REFERENCES medication_schedules(id) ON DELETE CASCADE,
+    scheduled_at_utc TEXT NOT NULL,
+    scheduled_local_time TEXT NOT NULL,
+    status TEXT NOT NULL,
+    acknowledged_at TEXT,
+    snoozed_until TEXT,
+    unconfirmed_at TEXT,
+    escalation_status TEXT NOT NULL DEFAULT 'NONE',
+    idempotency_key TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notification_attempts (
+    id TEXT PRIMARY KEY,
+    reminder_event_id TEXT NOT NULL REFERENCES reminder_events(id) ON DELETE CASCADE,
+    channel TEXT NOT NULL,
+    provider_message_id TEXT,
+    request_status TEXT NOT NULL,
+    delivery_status TEXT,
+    attempted_at TEXT NOT NULL,
+    error_code TEXT,
+    idempotency_key TEXT NOT NULL UNIQUE
+);
+"""
+
+
+def _iso_or_none(dt: datetime | None) -> str | None:
+    return dt.isoformat() if dt is not None else None
+
+
+def _parse_dt_or_none(raw: str | None) -> datetime | None:
+    return datetime.fromisoformat(raw) if raw else None
+
+
+class BackendStateRepository:
+    """Thread-safe SQLite repository enforcing patient/caregiver authorization boundaries."""
+
+    def __init__(self, db_path: str | Path = ":memory:") -> None:
+        self._db_path = str(db_path)
+        if self._db_path != ":memory:":
+            Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(_BACKEND_SCHEMA)
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def create_patient(
+        self,
+        owner_user_id: str,
+        display_name: str,
+        preferred_language: LanguageCode,
+        timezone_name: str,
+    ) -> PatientRecord:
+        patient_id = str(uuid4())
+        now = datetime.now(UTC)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO patients (id, owner_user_id, display_name, preferred_language, timezone, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    patient_id,
+                    owner_user_id,
+                    display_name,
+                    preferred_language.value,
+                    timezone_name,
+                    now.isoformat(),
+                ),
+            )
+        return PatientRecord(
+            id=patient_id,
+            owner_user_id=owner_user_id,
+            display_name=display_name,
+            preferred_language=preferred_language,
+            timezone=timezone_name,
+            created_at=now,
+        )
+
+    def assert_patient_access(self, patient_id: str, actor_user_id: str) -> PatientRecord:
+        row = self._conn.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Patient record not found.",
+            )
+        if row["owner_user_id"] == actor_user_id:
+            return self._row_to_patient(row)
+
+        cg_row = self._conn.execute(
+            "SELECT 1 FROM caregivers WHERE patient_id = ? AND caregiver_user_id = ?",
+            (patient_id, actor_user_id),
+        ).fetchone()
+        if cg_row is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not authorized to access this patient record.",
+            )
+        return self._row_to_patient(row)
+
+    def create_consultation(
+        self,
+        patient_id: str,
+        actor_user_id: str,
+        language_hint: str,
+        recorded_at: datetime | None = None,
+    ) -> ConsultationRecord:
+        self.assert_patient_access(patient_id, actor_user_id)
+        cid = str(uuid4())
+        now = datetime.now(UTC)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO consultations (
+                    id, patient_id, language_hint, transcription_status,
+                    recorded_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    patient_id,
+                    language_hint,
+                    TranscriptionStatus.PENDING.value,
+                    _iso_or_none(recorded_at or now),
+                    now.isoformat(),
+                    now.isoformat(),
+                ),
+            )
+        return self.get_consultation_for_actor(cid, actor_user_id)
+
+    def get_consultation_for_actor(
+        self, consultation_id: str, actor_user_id: str
+    ) -> ConsultationRecord:
+        row = self._conn.execute(
+            "SELECT * FROM consultations WHERE id = ?",
+            (consultation_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Consultation not found.",
+            )
+        self.assert_patient_access(row["patient_id"], actor_user_id)
+        return self._row_to_consultation(row)
+
+    def attach_audio(
+        self,
+        consultation_id: str,
+        actor_user_id: str,
+        storage_key: str,
+        encoding: str,
+        sample_rate_hz: int | None,
+        duration_seconds: float | None,
+        retention_delete_at: datetime,
+    ) -> ConsultationRecord:
+        self.get_consultation_for_actor(consultation_id, actor_user_id)
+        now = datetime.now(UTC)
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE consultations
+                SET storage_key = ?, audio_encoding = ?, audio_sample_rate_hz = ?,
+                    audio_duration_seconds = ?, retention_delete_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    storage_key,
+                    encoding,
+                    sample_rate_hz,
+                    duration_seconds,
+                    retention_delete_at.isoformat(),
+                    now.isoformat(),
+                    consultation_id,
+                ),
+            )
+        return self.get_consultation_for_actor(consultation_id, actor_user_id)
+
+    def save_transcription_outcome(
+        self,
+        consultation_id: str,
+        actor_user_id: str,
+        transcription_status: TranscriptionStatus,
+        transcript_text: str | None,
+        detected_language: str | None,
+        error_code: str | None,
+        error_message: str | None,
+    ) -> ConsultationRecord:
+        self.get_consultation_for_actor(consultation_id, actor_user_id)
+        now = datetime.now(UTC)
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE consultations
+                SET transcription_status = ?, transcript_text = ?, detected_language = ?,
+                    edited_by_user = 0, error_code = ?, error_message = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    transcription_status.value,
+                    transcript_text,
+                    detected_language,
+                    error_code,
+                    error_message,
+                    now.isoformat(),
+                    consultation_id,
+                ),
+            )
+        return self.get_consultation_for_actor(consultation_id, actor_user_id)
+
+    def update_corrected_transcript(
+        self,
+        consultation_id: str,
+        actor_user_id: str,
+        transcript_text: str,
+    ) -> ConsultationRecord:
+        self.get_consultation_for_actor(consultation_id, actor_user_id)
+        now = datetime.now(UTC)
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE consultations
+                SET transcript_text = ?, edited_by_user = 1,
+                    transcription_status = ?, error_code = NULL, error_message = NULL,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    transcript_text,
+                    TranscriptionStatus.SUCCEEDED.value,
+                    now.isoformat(),
+                    consultation_id,
+                ),
+            )
+        return self.get_consultation_for_actor(consultation_id, actor_user_id)
+
+    def save_extraction_candidates(
+        self,
+        consultation_id: str,
+        actor_user_id: str,
+        provider_name: str,
+        model_name: str,
+        payload: ExtractionPayload,
+    ) -> PrescriptionExtractionRecord:
+        consult = self.get_consultation_for_actor(consultation_id, actor_user_id)
+        now = datetime.now(UTC)
+        rx_status = (
+            PrescriptionStatus.NEEDS_REVIEW
+            if payload.medications
+            else PrescriptionStatus.DRAFT
+        )
+
+        with self._conn:
+            existing = self._conn.execute(
+                """
+                SELECT id FROM prescriptions
+                WHERE consultation_id = ? AND status IN ('DRAFT', 'NEEDS_REVIEW')
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (consultation_id,),
+            ).fetchone()
+            if existing is not None:
+                prescription_id = str(existing["id"])
+                self._conn.execute(
+                    "DELETE FROM medications WHERE prescription_id = ?",
+                    (prescription_id,),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE prescriptions
+                    SET status = ?, provider_name = ?, model_name = ?, schema_version = ?,
+                        extraction_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        rx_status.value,
+                        provider_name,
+                        model_name,
+                        payload.schema_version,
+                        payload.model_dump_json(),
+                        now.isoformat(),
+                        prescription_id,
+                    ),
+                )
+            else:
+                prescription_id = str(uuid4())
+                self._conn.execute(
+                    """
+                    INSERT INTO prescriptions (
+                        id, patient_id, consultation_id, status, provider_name, model_name,
+                        schema_version, extraction_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        prescription_id,
+                        consult.patient_id,
+                        consultation_id,
+                        rx_status.value,
+                        provider_name,
+                        model_name,
+                        payload.schema_version,
+                        payload.model_dump_json(),
+                        now.isoformat(),
+                        now.isoformat(),
+                    ),
+                )
+
+            for med in payload.medications:
+                med_id = str(uuid4())
+                self._conn.execute(
+                    """
+                    INSERT INTO medications (
+                        id, patient_id, prescription_id, name, brand_name, generic_name,
+                        strength, formulation, dose_instruction, source_quote,
+                        extraction_confidence, review_status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        med_id,
+                        consult.patient_id,
+                        prescription_id,
+                        med.name,
+                        med.brand_name,
+                        med.generic_name,
+                        med.strength,
+                        med.formulation,
+                        med.dose_instruction,
+                        " | ".join(med.source_quotes),
+                        med.confidence,
+                        ReviewStatus.NEEDS_REVIEW.value,
+                        now.isoformat(),
+                        now.isoformat(),
+                    ),
+                )
+        return self.get_extraction_for_consultation(consultation_id, actor_user_id)
+
+    def get_extraction_for_consultation(
+        self,
+        consultation_id: str,
+        actor_user_id: str,
+    ) -> PrescriptionExtractionRecord:
+        self.get_consultation_for_actor(consultation_id, actor_user_id)
+        rx_row = self._conn.execute(
+            """
+            SELECT * FROM prescriptions
+            WHERE consultation_id = ?
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (consultation_id,),
+        ).fetchone()
+        if rx_row is None or not rx_row["extraction_json"]:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No extraction available for this consultation yet.",
+            )
+        med_rows = self._conn.execute(
+            "SELECT id FROM medications WHERE prescription_id = ? ORDER BY created_at ASC",
+            (rx_row["id"],),
+        ).fetchall()
+        payload = ExtractionPayload.model_validate_json(rx_row["extraction_json"])
+        return PrescriptionExtractionRecord(
+            prescription_id=rx_row["id"],
+            consultation_id=rx_row["consultation_id"],
+            patient_id=rx_row["patient_id"],
+            status=PrescriptionStatus(rx_row["status"]),
+            provider_name=rx_row["provider_name"],
+            model_name=rx_row["model_name"],
+            schema_version=rx_row["schema_version"],
+            payload=payload,
+            medication_ids=tuple(str(r["id"]) for r in med_rows),
+            confirmed_by=rx_row["confirmed_by"],
+            confirmed_at=_parse_dt_or_none(rx_row["confirmed_at"]),
+            updated_at=datetime.fromisoformat(rx_row["updated_at"]),
+        )
+
+    def confirm_prescription(
+        self,
+        prescription_id: str,
+        actor_user_id: str,
+        body: PrescriptionConfirmRequest,
+    ) -> tuple[PrescriptionStatus, datetime, list[ConfirmedScheduleRecord]]:
+        rx_row = self._conn.execute(
+            "SELECT * FROM prescriptions WHERE id = ?",
+            (prescription_id,),
+        ).fetchone()
+        if rx_row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Prescription not found.",
+            )
+        patient_id = str(rx_row["patient_id"])
+        self.assert_patient_access(patient_id, actor_user_id)
+
+        current_status = PrescriptionStatus(rx_row["status"])
+        if current_status in (PrescriptionStatus.CONFIRMED, PrescriptionStatus.SUPERSEDED):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Prescription has already been finalized. Edit individual schedules instead.",
+            )
+        if current_status == PrescriptionStatus.REJECTED:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Rejected prescriptions cannot be confirmed.",
+            )
+
+        now = datetime.now(UTC)
+        created_schedules: list[ConfirmedScheduleRecord] = []
+        confirmed_med_ids: set[str] = set()
+
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE prescriptions
+                SET status = ?, confirmed_by = ?, confirmed_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    PrescriptionStatus.CONFIRMED.value,
+                    body.confirmed_by,
+                    now.isoformat(),
+                    now.isoformat(),
+                    prescription_id,
+                ),
+            )
+
+            for item in body.medications:
+                med_id = str(item.medication_id) if item.medication_id else str(uuid4())
+                existing_med = self._conn.execute(
+                    "SELECT id FROM medications WHERE id = ? AND prescription_id = ?",
+                    (med_id, prescription_id),
+                ).fetchone()
+                if existing_med is not None:
+                    self._conn.execute(
+                        """
+                        UPDATE medications
+                        SET name = ?, strength = ?, formulation = ?, dose_instruction = ?,
+                            review_status = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            item.name,
+                            item.strength,
+                            item.formulation,
+                            item.dose_instruction,
+                            ReviewStatus.CONFIRMED.value,
+                            now.isoformat(),
+                            med_id,
+                        ),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        INSERT INTO medications (
+                            id, patient_id, prescription_id, name, strength, formulation,
+                            dose_instruction, source_quote, review_status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            med_id,
+                            patient_id,
+                            prescription_id,
+                            item.name,
+                            item.strength,
+                            item.formulation,
+                            item.dose_instruction,
+                            "Human-entered/edited during prescription confirmation",
+                            ReviewStatus.CONFIRMED.value,
+                            now.isoformat(),
+                            now.isoformat(),
+                        ),
+                    )
+                confirmed_med_ids.add(med_id)
+
+                sched_id = str(uuid4())
+                self._conn.execute(
+                    """
+                    INSERT INTO medication_schedules (
+                        id, medication_id, patient_id, prescription_id, frequency,
+                        local_times_json, food_instruction, start_date, end_date,
+                        timezone, is_active, confirmed_at, schedule_version,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 1, ?, ?)
+                    """,
+                    (
+                        sched_id,
+                        med_id,
+                        patient_id,
+                        prescription_id,
+                        item.frequency,
+                        json.dumps(item.local_times),
+                        item.food_instruction,
+                        item.start_date.isoformat() if item.start_date else None,
+                        item.end_date.isoformat() if item.end_date else None,
+                        item.timezone,
+                        now.isoformat(),
+                        now.isoformat(),
+                        now.isoformat(),
+                    ),
+                )
+                created_schedules.append(
+                    ConfirmedScheduleRecord(
+                        id=sched_id,
+                        medication_id=med_id,
+                        patient_id=patient_id,
+                        prescription_id=prescription_id,
+                        name=item.name,
+                        strength=item.strength,
+                        formulation=item.formulation,
+                        dose_instruction=item.dose_instruction,
+                        frequency=item.frequency,
+                        local_times=tuple(item.local_times),
+                        food_instruction=item.food_instruction,
+                        timezone=item.timezone,
+                        is_active=True,
+                        schedule_version=1,
+                        confirmed_at=now,
+                    )
+                )
+
+            all_meds = self._conn.execute(
+                "SELECT id FROM medications WHERE prescription_id = ?",
+                (prescription_id,),
+            ).fetchall()
+            for r in all_meds:
+                if str(r["id"]) not in confirmed_med_ids:
+                    self._conn.execute(
+                        "UPDATE medications SET review_status = ?, updated_at = ? WHERE id = ?",
+                        (ReviewStatus.REJECTED.value, now.isoformat(), r["id"]),
+                    )
+
+            self._insert_audit_event(
+                patient_id=patient_id,
+                actor_id=actor_user_id,
+                entity_type="prescription",
+                entity_id=prescription_id,
+                action="prescription_confirmed",
+                before_data={"status": current_status.value},
+                after_data={
+                    "status": PrescriptionStatus.CONFIRMED.value,
+                    "confirmed_by": body.confirmed_by,
+                    "schedule_ids": [s.id for s in created_schedules],
+                },
+                created_at=now,
+            )
+
+        return PrescriptionStatus.CONFIRMED, now, created_schedules
+
+    def list_active_schedules_for_patient(
+        self,
+        patient_id: str,
+        actor_user_id: str,
+    ) -> list[ConfirmedScheduleRecord]:
+        self.assert_patient_access(patient_id, actor_user_id)
+        rows = self._conn.execute(
+            """
+            SELECT ms.*, m.name, m.strength, m.formulation, m.dose_instruction
+            FROM medication_schedules ms
+            JOIN medications m ON m.id = ms.medication_id
+            WHERE ms.patient_id = ? AND ms.is_active = 1
+            ORDER BY ms.created_at ASC
+            """,
+            (patient_id,),
+        ).fetchall()
+        return [
+            ConfirmedScheduleRecord(
+                id=r["id"],
+                medication_id=r["medication_id"],
+                patient_id=r["patient_id"],
+                prescription_id=r["prescription_id"],
+                name=r["name"],
+                strength=r["strength"],
+                formulation=r["formulation"],
+                dose_instruction=r["dose_instruction"],
+                frequency=r["frequency"],
+                local_times=tuple(json.loads(r["local_times_json"])),
+                food_instruction=r["food_instruction"],
+                timezone=r["timezone"],
+                is_active=bool(r["is_active"]),
+                schedule_version=int(r["schedule_version"]),
+                confirmed_at=datetime.fromisoformat(r["confirmed_at"]),
+            )
+            for r in rows
+        ]
+
+    def get_schedule_for_actor(
+        self,
+        schedule_id: str,
+        actor_user_id: str,
+    ) -> ConfirmedScheduleRecord:
+        row = self._conn.execute(
+            """
+            SELECT ms.*, m.name, m.strength, m.formulation, m.dose_instruction
+            FROM medication_schedules ms
+            JOIN medications m ON m.id = ms.medication_id
+            WHERE ms.id = ?
+            """,
+            (schedule_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Schedule not found.",
+            )
+        self.assert_patient_access(str(row["patient_id"]), actor_user_id)
+        return ConfirmedScheduleRecord(
+            id=row["id"],
+            medication_id=row["medication_id"],
+            patient_id=row["patient_id"],
+            prescription_id=row["prescription_id"],
+            name=row["name"],
+            strength=row["strength"],
+            formulation=row["formulation"],
+            dose_instruction=row["dose_instruction"],
+            frequency=row["frequency"],
+            local_times=tuple(json.loads(row["local_times_json"])),
+            food_instruction=row["food_instruction"],
+            timezone=row["timezone"],
+            is_active=bool(row["is_active"]),
+            schedule_version=int(row["schedule_version"]),
+            confirmed_at=datetime.fromisoformat(row["confirmed_at"]),
+        )
+
+    def update_confirmed_schedule(
+        self,
+        schedule_id: str,
+        actor_user_id: str,
+        frequency: str,
+        local_times: list[str],
+        food_instruction: str | None,
+    ) -> ConfirmedScheduleRecord:
+        row = self._conn.execute(
+            """
+            SELECT ms.*, m.name, m.strength, m.formulation, m.dose_instruction
+            FROM medication_schedules ms
+            JOIN medications m ON m.id = ms.medication_id
+            WHERE ms.id = ?
+            """,
+            (schedule_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Schedule not found.",
+            )
+        patient_id = str(row["patient_id"])
+        self.assert_patient_access(patient_id, actor_user_id)
+
+        now = datetime.now(UTC)
+        new_version = int(row["schedule_version"]) + 1
+        before_data = {
+            "frequency": row["frequency"],
+            "local_times": json.loads(row["local_times_json"]),
+            "food_instruction": row["food_instruction"],
+            "schedule_version": int(row["schedule_version"]),
+        }
+        after_data = {
+            "frequency": frequency,
+            "local_times": local_times,
+            "food_instruction": food_instruction,
+            "schedule_version": new_version,
+        }
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE medication_schedules
+                SET frequency = ?, local_times_json = ?, food_instruction = ?,
+                    schedule_version = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    frequency,
+                    json.dumps(local_times),
+                    food_instruction,
+                    new_version,
+                    now.isoformat(),
+                    schedule_id,
+                ),
+            )
+            self._insert_audit_event(
+                patient_id=patient_id,
+                actor_id=actor_user_id,
+                entity_type="medication_schedule",
+                entity_id=schedule_id,
+                action="schedule_edited",
+                before_data=before_data,
+                after_data=after_data,
+                created_at=now,
+            )
+
+        return ConfirmedScheduleRecord(
+            id=row["id"],
+            medication_id=row["medication_id"],
+            patient_id=patient_id,
+            prescription_id=row["prescription_id"],
+            name=row["name"],
+            strength=row["strength"],
+            formulation=row["formulation"],
+            dose_instruction=row["dose_instruction"],
+            frequency=frequency,
+            local_times=tuple(local_times),
+            food_instruction=food_instruction,
+            timezone=row["timezone"],
+            is_active=bool(row["is_active"]),
+            schedule_version=new_version,
+            confirmed_at=datetime.fromisoformat(row["confirmed_at"]),
+        )
+
+    def list_audit_events(self, patient_id: str, actor_user_id: str) -> list[AuditEventRecord]:
+        self.assert_patient_access(patient_id, actor_user_id)
+        rows = self._conn.execute(
+            "SELECT * FROM audit_events WHERE patient_id = ? ORDER BY created_at ASC",
+            (patient_id,),
+        ).fetchall()
+        return [
+            AuditEventRecord(
+                id=r["id"],
+                patient_id=r["patient_id"],
+                actor_id=r["actor_id"],
+                entity_type=r["entity_type"],
+                entity_id=r["entity_id"],
+                action=r["action"],
+                before_data=json.loads(r["before_json"]) if r["before_json"] else None,
+                after_data=json.loads(r["after_json"]) if r["after_json"] else None,
+                created_at=datetime.fromisoformat(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def _insert_audit_event(
+        self,
+        *,
+        patient_id: str,
+        actor_id: str,
+        entity_type: str,
+        entity_id: str,
+        action: str,
+        before_data: dict[str, Any] | None,
+        after_data: dict[str, Any] | None,
+        created_at: datetime,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO audit_events (
+                id, patient_id, actor_id, entity_type, entity_id,
+                action, before_json, after_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(uuid4()),
+                patient_id,
+                actor_id,
+                entity_type,
+                entity_id,
+                action,
+                json.dumps(before_data) if before_data is not None else None,
+                json.dumps(after_data) if after_data is not None else None,
+                created_at.isoformat(),
+            ),
+        )
+
+    def sync_reminder_events(
+        self,
+        items: list[ReminderEventSyncItem],
+        actor_user_id: str,
+    ) -> list[ReminderEventRecord]:
+        """Idempotently persist local reminder events with conflict protection."""
+        now = datetime.now(UTC)
+        synced_ids: list[str] = []
+        for item in items:
+            self.assert_patient_access(str(item.patient_id), actor_user_id)
+            sched_exists = self._conn.execute(
+                "SELECT id FROM medication_schedules WHERE id = ? AND patient_id = ?",
+                (str(item.schedule_id), str(item.patient_id)),
+            ).fetchone()
+            if sched_exists is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Schedule referenced by reminder event not found.",
+                )
+
+            existing = self._conn.execute(
+                "SELECT * FROM reminder_events WHERE idempotency_key = ? OR id = ?",
+                (item.idempotency_key, str(item.event_id)),
+            ).fetchone()
+
+            with self._conn:
+                if existing is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO reminder_events (
+                            id, patient_id, schedule_id, scheduled_at_utc, scheduled_local_time,
+                            status, acknowledged_at, snoozed_until, unconfirmed_at,
+                            escalation_status, idempotency_key, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(item.event_id),
+                            str(item.patient_id),
+                            str(item.schedule_id),
+                            item.scheduled_at_utc.isoformat(),
+                            item.scheduled_local_time,
+                            item.status.value,
+                            _iso_or_none(item.acknowledged_at),
+                            _iso_or_none(item.snoozed_until),
+                            _iso_or_none(item.unconfirmed_at),
+                            EscalationStatus.ELIGIBLE.value
+                            if item.status == ReminderStatus.UNCONFIRMED
+                            else EscalationStatus.NONE.value,
+                            item.idempotency_key,
+                            now.isoformat(),
+                            now.isoformat(),
+                        ),
+                    )
+                    synced_ids.append(str(item.event_id))
+                else:
+                    current_status = ReminderStatus(existing["status"])
+                    # Conflict rule: ACKNOWLEDGED cannot be reverted to PENDING/SNOOZED/UNCONFIRMED
+                    if current_status == ReminderStatus.ACKNOWLEDGED and item.status != ReminderStatus.ACKNOWLEDGED:
+                        synced_ids.append(str(existing["id"]))
+                        continue
+
+                    next_escalation = existing["escalation_status"]
+                    if item.status == ReminderStatus.ACKNOWLEDGED:
+                        next_escalation = EscalationStatus.NONE.value
+                    elif (
+                        item.status == ReminderStatus.UNCONFIRMED
+                        and existing["escalation_status"] == EscalationStatus.NONE.value
+                    ):
+                        next_escalation = EscalationStatus.ELIGIBLE.value
+
+                    self._conn.execute(
+                        """
+                        UPDATE reminder_events
+                        SET status = ?, acknowledged_at = COALESCE(?, acknowledged_at),
+                            snoozed_until = COALESCE(?, snoozed_until),
+                            unconfirmed_at = COALESCE(?, unconfirmed_at),
+                            escalation_status = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            item.status.value,
+                            _iso_or_none(item.acknowledged_at),
+                            _iso_or_none(item.snoozed_until),
+                            _iso_or_none(item.unconfirmed_at),
+                            next_escalation,
+                            now.isoformat(),
+                            existing["id"],
+                        ),
+                    )
+                    synced_ids.append(str(existing["id"]))
+
+        return [self.get_reminder_event_by_id(eid) for eid in synced_ids]
+
+    def get_reminder_event_by_id(self, event_id: str) -> ReminderEventRecord:
+        row = self._conn.execute(
+            "SELECT * FROM reminder_events WHERE id = ?",
+            (event_id,),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reminder event not found.")
+        return self._row_to_reminder_event(row)
+
+    def list_reminder_events_for_patient(
+        self,
+        patient_id: str,
+        actor_user_id: str,
+    ) -> list[ReminderEventRecord]:
+        self.assert_patient_access(patient_id, actor_user_id)
+        rows = self._conn.execute(
+            "SELECT * FROM reminder_events WHERE patient_id = ? ORDER BY scheduled_at_utc ASC",
+            (patient_id,),
+        ).fetchall()
+        return [self._row_to_reminder_event(r) for r in rows]
+
+    def upsert_caregiver(
+        self,
+        body: CaregiverCreate,
+        actor_user_id: str,
+    ) -> CaregiverRecord:
+        patient_id = str(body.patient_id)
+        self.assert_patient_access(patient_id, actor_user_id)
+        now = datetime.now(UTC)
+        cg_id = str(uuid4())
+        with self._conn:
+            if body.is_primary:
+                self._conn.execute(
+                    "UPDATE caregivers SET is_primary = 0 WHERE patient_id = ?",
+                    (patient_id,),
+                )
+            self._conn.execute(
+                """
+                INSERT INTO caregivers (
+                    id, patient_id, caregiver_user_id, display_name, phone_e164,
+                    is_primary, whatsapp_opt_in_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cg_id,
+                    patient_id,
+                    actor_user_id,
+                    body.display_name,
+                    body.phone_e164,
+                    1 if body.is_primary else 0,
+                    _iso_or_none(body.whatsapp_opt_in_at or now),
+                    now.isoformat(),
+                ),
+            )
+            self._insert_audit_event(
+                patient_id=patient_id,
+                actor_id=actor_user_id,
+                entity_type="caregiver",
+                entity_id=cg_id,
+                action="caregiver_updated",
+                before_data=None,
+                after_data={"caregiver_id": cg_id, "is_primary": body.is_primary},
+                created_at=now,
+            )
+        cg = self.get_primary_caregiver_internal(patient_id)
+        assert cg is not None
+        return cg
+
+    def get_primary_caregiver(
+        self,
+        patient_id: str,
+        actor_user_id: str,
+    ) -> CaregiverRecord | None:
+        self.assert_patient_access(patient_id, actor_user_id)
+        return self.get_primary_caregiver_internal(patient_id)
+
+    def get_primary_caregiver_internal(self, patient_id: str) -> CaregiverRecord | None:
+        row = self._conn.execute(
+            """
+            SELECT * FROM caregivers
+            WHERE patient_id = ? AND is_primary = 1
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (patient_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return CaregiverRecord(
+            id=row["id"],
+            patient_id=row["patient_id"],
+            display_name=row["display_name"],
+            phone_e164=row["phone_e164"],
+            is_primary=bool(row["is_primary"]),
+            whatsapp_opt_in_at=_parse_dt_or_none(row["whatsapp_opt_in_at"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+        )
+
+    def get_schedule_display_label(self, schedule_id: str) -> str:
+        row = self._conn.execute(
+            """
+            SELECT m.name, m.strength, m.formulation
+            FROM medication_schedules ms
+            JOIN medications m ON m.id = ms.medication_id
+            WHERE ms.id = ?
+            """,
+            (schedule_id,),
+        ).fetchone()
+        if row is None:
+            return "Scheduled medicine"
+        return " ".join(p for p in (row["name"], row["strength"], row["formulation"]) if p)
+
+    def get_notification_attempt_by_key(
+        self,
+        idempotency_key: str,
+    ) -> NotificationAttemptRecord | None:
+        row = self._conn.execute(
+            "SELECT * FROM notification_attempts WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_notification_attempt(row)
+
+    def record_notification_attempt(
+        self,
+        *,
+        reminder_event_id: str,
+        channel: str,
+        provider_message_id: str | None,
+        request_status: str,
+        error_code: str | None,
+        idempotency_key: str,
+    ) -> NotificationAttemptRecord:
+        now = datetime.now(UTC)
+        attempt_id = str(uuid4())
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO notification_attempts (
+                    id, reminder_event_id, channel, provider_message_id,
+                    request_status, delivery_status, attempted_at, error_code, idempotency_key
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                """,
+                (
+                    attempt_id,
+                    reminder_event_id,
+                    channel,
+                    provider_message_id,
+                    request_status,
+                    now.isoformat(),
+                    error_code,
+                    idempotency_key,
+                ),
+            )
+        found = self.get_notification_attempt_by_key(idempotency_key)
+        assert found is not None
+        return found
+
+    def update_event_escalation_status(
+        self,
+        event_id: str,
+        escalation_status: EscalationStatus,
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE reminder_events SET escalation_status = ?, updated_at = ? WHERE id = ?",
+                (escalation_status.value, datetime.now(UTC).isoformat(), event_id),
+            )
+
+    def update_notification_delivery_status(
+        self,
+        provider_message_id: str,
+        delivery_status: str,
+    ) -> NotificationAttemptRecord | None:
+        """Apply Meta webhook status callback (sent/delivered/read/failed) honestly."""
+        row = self._conn.execute(
+            "SELECT * FROM notification_attempts WHERE provider_message_id = ?",
+            (provider_message_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        with self._conn:
+            self._conn.execute(
+                "UPDATE notification_attempts SET delivery_status = ? WHERE id = ?",
+                (delivery_status, row["id"]),
+            )
+            if delivery_status in ("sent", "delivered", "read"):
+                next_esc = (
+                    EscalationStatus.DELIVERED.value
+                    if delivery_status in ("delivered", "read")
+                    else EscalationStatus.SENT.value
+                )
+                self._conn.execute(
+                    "UPDATE reminder_events SET escalation_status = ?, updated_at = ? WHERE id = ?",
+                    (next_esc, datetime.now(UTC).isoformat(), row["reminder_event_id"]),
+                )
+            elif delivery_status == "failed":
+                self._conn.execute(
+                    "UPDATE reminder_events SET escalation_status = ?, updated_at = ? WHERE id = ?",
+                    (EscalationStatus.FAILED.value, datetime.now(UTC).isoformat(), row["reminder_event_id"]),
+                )
+        updated = self._conn.execute(
+            "SELECT * FROM notification_attempts WHERE id = ?",
+            (row["id"],),
+        ).fetchone()
+        return self._row_to_notification_attempt(updated)
+
+    def list_notification_attempts_for_patient(
+        self,
+        patient_id: str,
+        actor_user_id: str,
+    ) -> list[NotificationAttemptRecord]:
+        self.assert_patient_access(patient_id, actor_user_id)
+        rows = self._conn.execute(
+            """
+            SELECT na.*
+            FROM notification_attempts na
+            JOIN reminder_events re ON re.id = na.reminder_event_id
+            WHERE re.patient_id = ?
+            ORDER BY na.attempted_at ASC
+            """,
+            (patient_id,),
+        ).fetchall()
+        return [self._row_to_notification_attempt(r) for r in rows]
+
+    def list_expired_audio_consultations(self, cutoff_utc: datetime) -> list[tuple[str, str]]:
+        rows = self._conn.execute(
+            """
+            SELECT id, storage_key FROM consultations
+            WHERE storage_key IS NOT NULL
+              AND retention_delete_at IS NOT NULL
+              AND retention_delete_at <= ?
+            """,
+            (cutoff_utc.isoformat(),),
+        ).fetchall()
+        return [(str(r["id"]), str(r["storage_key"])) for r in rows]
+
+    def clear_consultation_audio_key(self, consultation_id: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE consultations SET storage_key = NULL, updated_at = ? WHERE id = ?",
+                (datetime.now(UTC).isoformat(), consultation_id),
+            )
+
+    @staticmethod
+    def _row_to_notification_attempt(row: sqlite3.Row) -> NotificationAttemptRecord:
+        return NotificationAttemptRecord(
+            id=row["id"],
+            reminder_event_id=row["reminder_event_id"],
+            channel=row["channel"],
+            provider_message_id=row["provider_message_id"],
+            request_status=row["request_status"],
+            delivery_status=row["delivery_status"],
+            attempted_at=datetime.fromisoformat(row["attempted_at"]),
+            error_code=row["error_code"],
+            idempotency_key=row["idempotency_key"],
+        )
+
+    @staticmethod
+    def _row_to_reminder_event(row: sqlite3.Row) -> ReminderEventRecord:
+        return ReminderEventRecord(
+            id=row["id"],
+            patient_id=row["patient_id"],
+            schedule_id=row["schedule_id"],
+            scheduled_at_utc=datetime.fromisoformat(row["scheduled_at_utc"]),
+            scheduled_local_time=row["scheduled_local_time"],
+            status=ReminderStatus(row["status"]),
+            acknowledged_at=_parse_dt_or_none(row["acknowledged_at"]),
+            snoozed_until=_parse_dt_or_none(row["snoozed_until"]),
+            unconfirmed_at=_parse_dt_or_none(row["unconfirmed_at"]),
+            escalation_status=EscalationStatus(row["escalation_status"]),
+            idempotency_key=row["idempotency_key"],
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_patient(row: sqlite3.Row) -> PatientRecord:
+        return PatientRecord(
+            id=row["id"],
+            owner_user_id=row["owner_user_id"],
+            display_name=row["display_name"],
+            preferred_language=LanguageCode(row["preferred_language"]),
+            timezone=row["timezone"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+        )
+
+    @staticmethod
+    def _row_to_consultation(row: sqlite3.Row) -> ConsultationRecord:
+        return ConsultationRecord(
+            id=row["id"],
+            patient_id=row["patient_id"],
+            language_hint=row["language_hint"],
+            storage_key=row["storage_key"],
+            audio_encoding=row["audio_encoding"],
+            audio_sample_rate_hz=row["audio_sample_rate_hz"],
+            audio_duration_seconds=row["audio_duration_seconds"],
+            transcript_text=row["transcript_text"],
+            detected_language=row["detected_language"],
+            transcription_status=TranscriptionStatus(row["transcription_status"]),
+            edited_by_user=bool(row["edited_by_user"]),
+            error_code=row["error_code"],
+            error_message=row["error_message"],
+            recorded_at=_parse_dt_or_none(row["recorded_at"]),
+            retention_delete_at=_parse_dt_or_none(row["retention_delete_at"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+            updated_at=datetime.fromisoformat(row["updated_at"]),
+        )
