@@ -11,6 +11,7 @@ India-first care companion that turns an explicitly recorded doctor visit into a
 - [RESEARCH.md](RESEARCH.md) — Indian medication intelligence APIs & data licensing research
 - [docs/ADR/0001-python-project-structure.md](docs/ADR/0001-python-project-structure.md) — Python project structure decision
 - [docs/ADR/0002-client-ui-and-auth-foundation.md](docs/ADR/0002-client-ui-and-auth-foundation.md) — Local SQLite core, Foundation shell, and auth decision
+- [docs/ADR/0003-android-foundation.md](docs/ADR/0003-android-foundation.md) — Flet packaging for the Android client
 - [docs/API.md](docs/API.md) — versioned backend API contract
 - [docs/SECURITY.md](docs/SECURITY.md) — security, privacy, and consent review checklist
 
@@ -45,13 +46,32 @@ Run the desktop client shell:
 .\.venv\Scripts\python.exe -m caresaar.app.shell
 ```
 
+## Android foundation
+
+The Android home screen opens in English or Hindi. Use **Set up profile** to sign in or create a Supabase email/password account. If the project requires email confirmation, open the confirmation link and return to Caresaar to sign in. After sign-in, save the patient profile. The phone uses the backend's patient ID and stores the profile in app-private SQLite for that account. Sign in again after fully closing the app or when the session expires.
+
+For account access, configure the backend with `AUTH_MODE=supabase`, `SUPABASE_URL`, and `SUPABASE_PUBLISHABLE_KEY`, then expose it over HTTPS. Supply its public HTTPS origin in `client/assets/backend-url.txt` before building the APK. The file is gitignored and should contain only the origin, such as `https://care.example.com`. The app shows an unavailable state when the origin is absent. Enable email sign-up in Supabase Auth to allow first-time users to register.
+
+For email confirmation links on a phone, set the optional backend `SUPABASE_AUTH_REDIRECT_URL` to the public HTTPS URL of `/api/v1/auth/confirmed`. Add that exact URL under **Supabase → Authentication → URL Configuration → Redirect URLs**, then restart the backend. The default Supabase confirmation template with `{{ .ConfirmationURL }}` carries the redirect in new emails. Without a configured redirect, Supabase uses the project's Site URL. Supabase verifies the link before redirecting to the page, which directs the user to sign in to the app.
+
+From the repository root on Linux, install the Android build extra and build a test APK for an ARM64 phone:
+
+```bash
+.venv/bin/python -m pip install -e './client[android]'
+.venv/bin/flet build apk client --arch arm64-v8a --python-version 3.12
+```
+
+Flet prompts for the Flutter SDK, JDK, and Android SDK on the first build. The APK is written to `client/build/apk/caresaar.apk`. To test on a USB-debugging-enabled phone, run `adb devices`, then `adb install -r client/build/apk/caresaar.apk`. Open **Caresaar** and choose **Set up profile**. With a configured backend, sign in, save the profile, and verify that the same profile appears after signing out and back in.
+
+On WSL, Windows `adb.exe` can install the APK on a phone connected to Windows. Use the APK's Windows path from `wslpath -w client/build/apk/caresaar.apk`.
+
 ## Database migrations
 
-Supabase PostgreSQL migrations live in [supabase/migrations/0001_initial_schema.sql](supabase/migrations/0001_initial_schema.sql) and include Row Level Security (RLS) policies scoping records to the owning patient user or linked caregiver user. Apply this SQL file in your Supabase SQL Editor before enabling `AUTH_MODE=supabase` or cloud sync.
+Supabase PostgreSQL migrations live in [supabase/migrations/0001_initial_schema.sql](supabase/migrations/0001_initial_schema.sql) and include Row Level Security (RLS) policies scoping records to the owning patient user or linked caregiver user. Apply this SQL file in your Supabase SQL Editor before enabling cloud sync. Profile setup currently saves to the backend's SQLite database and the phone.
 
 ## Known MVP boundaries & pending external verifications
 
 - **Medication data ([RESEARCH.md](RESEARCH.md)):** ABDM Drug Registry adapter returns `not_configured` until official sandbox credentials/OpenAPI spec are obtained (`MEDICINE_SEARCH_API_KEY`); `MEDICINE_SEARCH_PROVIDER=DEMO` provides explicitly labelled development fixtures only.
 - **WhatsApp Cloud API:** `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_TEMPLATE_NAME`, and `WHATSAPP_WEBHOOK_VERIFY_TOKEN` remain unset in `.env` until Meta WhatsApp Business Cloud API is connected; delivery confirmation relies on Meta webhook callbacks (`/api/v1/webhooks/whatsapp`).
-- **Supabase JWT Auth:** `SUPABASE_JWT_SECRET` is required in `.env` before switching `AUTH_MODE=supabase` in staging/production.
+- **Supabase Auth:** Live phone sign-in requires a configured Supabase project and an HTTPS backend. The older `SUPABASE_JWT_SECRET` setting supports legacy HS256 verification when the backend has no Supabase Auth endpoint configured.
 - **Mobile hardware/OS delivery:** Physical Android device verification (native microphone capture, `AlarmManager`, notification/exact-alarm permissions, Doze/reboot recovery) is not covered by desktop Python runs.

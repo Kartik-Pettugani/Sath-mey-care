@@ -10,6 +10,7 @@ credentials.json
 *.keystore
 *.jks
 *.key
+client/assets/backend-url.txt
 
 # Local consultation audio & runtime state
 *.m4a

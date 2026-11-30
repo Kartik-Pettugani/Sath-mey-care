@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import base64
+import json
 import struct
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
+import pytest
 from caresaar.audio.playback.player import OfflineReminderAudioManager, PlaybackSource
 from caresaar.audio.recording.recorder import ForegroundAudioRecorder
 from caresaar.audio.upload.uploader import ConsultationUploadCoordinator
+from caresaar.core.error.errors import ClientError, ErrorKind
 from caresaar.core.network.api_client import CaresaarApiClient
 from caresaar.data.local.database import LocalDatabase
 from caresaar.domain.model.models import PatientProfile, ReminderStatus
 from caresaar.feature.caregiver.presenter import CaregiverPresenter
 from caresaar.feature.medicines.presenter import MedicinesPresenter
+from caresaar.feature.onboarding.presenter import PatientSetupPresenter
 from caresaar.feature.prescriptionreview.presenter import (
     CandidateDecision,
     PrescriptionReviewPresenter,
@@ -34,6 +38,7 @@ from caresaar_api.services.extraction.llm_adapter import ExtractionInput, RawExt
 from caresaar_api.services.notifications.whatsapp_adapter import WhatsAppCloudAdapter
 from caresaar_api.services.speech.google_tts_adapter import GoogleTtsAdapter
 from caresaar_api.services.storage.audio_storage import PrivateAudioStorage
+from caresaar_api.services.supabase_auth import SupabaseAuth, get_supabase_auth
 from caresaar_api.services.transcription.google_stt_adapter import GoogleSttAdapter
 
 
@@ -113,6 +118,143 @@ class _TestClientBridgeTransport(httpx.BaseTransport):
             headers=resp.headers,
             content=resp.content,
         )
+
+
+def test_phone_sign_in_and_profile_setup_use_the_authenticated_patient_id(tmp_path: Path) -> None:
+    password = " synthetic-password "
+    users = {
+        "patient@example.test": "3f8f7269-1dd0-471e-bef0-1dfded41ab86",
+        "other@example.test": "ae7522da-e6f9-428f-8aa4-4537fbbcd0aa",
+    }
+    tokens = {f"test-access-{index}": user_id for index, user_id in enumerate(users.values())}
+
+    def supabase(request: httpx.Request) -> httpx.Response:
+        assert request.headers["apikey"] == "synthetic-publishable-key"
+        if request.url.path == "/auth/v1/token":
+            assert request.url.params["grant_type"] == "password"
+            data = json.loads(request.content)
+            if data["password"] != password or data["email"] not in users:
+                return httpx.Response(400, json={"msg": "Synthetic provider rejection"})
+            user_id = users[data["email"]]
+            token = next(key for key, value in tokens.items() if value == user_id)
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": token,
+                    "user": {"id": user_id, "role": "authenticated"},
+                },
+            )
+        assert request.url.path == "/auth/v1/user"
+        token = request.headers["Authorization"].removeprefix("Bearer ")
+        if token not in tokens:
+            return httpx.Response(401, json={"msg": "Synthetic invalid token"})
+        return httpx.Response(200, json={"id": tokens[token], "role": "authenticated"})
+
+    settings = Settings(
+        auth_mode="supabase",
+        supabase_url="https://example.test",
+        supabase_anon_key="synthetic-publishable-key",
+    )
+    app = create_app(
+        settings=settings,
+        repo=BackendStateRepository(tmp_path / "backend.db"),
+        audio_storage=PrivateAudioStorage(tmp_path / "audio"),
+    )
+    provider = SupabaseAuth(settings, transport=httpx.MockTransport(supabase))
+    app.dependency_overrides[get_supabase_auth] = lambda: provider
+    test_client = TestClient(app)
+    api = CaresaarApiClient(
+        base_url="https://phone-backend.example.test",
+        transport=_TestClientBridgeTransport(test_client),
+    )
+    phone = PatientSetupPresenter(api, tmp_path / "phone")
+
+    assert test_client.get("/api/v1/patients/me").status_code == 401
+    with pytest.raises(ClientError) as bad_login:
+        phone.sign_in("patient@example.test", "incorrect-password")
+    assert bad_login.value.kind == ErrorKind.UNAUTHORIZED
+    assert not phone.signed_in
+
+    assert phone.sign_in("patient@example.test", password) is None
+    created = phone.set_up_profile("Test patient", "hi")
+    assert created.patient is not None
+    patient_id = created.patient.id
+    assert created.patient.preferred_language == "hi"
+    assert api.create_consultation(patient_id).patient_id == patient_id
+    retried = phone.set_up_profile("Retry should preserve the original profile", "en")
+    assert retried.patient is not None
+    assert retried.patient.id == patient_id
+    assert retried.patient.display_name == "Test patient"
+
+    phone.sign_out()
+    assert phone.sign_in("other@example.test", password) is None
+    with pytest.raises(ClientError) as forbidden:
+        api.create_consultation(patient_id)
+    assert forbidden.value.kind == ErrorKind.UNAUTHORIZED
+    phone.sign_out()
+
+    restored = phone.sign_in("patient@example.test", password)
+    assert restored is not None and restored.patient is not None
+    assert restored.patient.id == patient_id
+    cache = next((tmp_path / "phone").rglob("caresaar_local.db"))
+    assert cache.parent.name == users["patient@example.test"]
+
+
+@pytest.mark.parametrize("confirm_email", [True, False])
+@pytest.mark.parametrize(
+    "redirect_url", ["", "https://phone-backend.example.test/api/v1/auth/confirmed"]
+)
+def test_phone_sign_up_respects_supabase_email_confirmation(
+    tmp_path: Path, confirm_email: bool, redirect_url: str
+) -> None:
+    user = {"id": "908c5f6b-ac5f-4a8f-9427-13117b4e92cc", "role": "authenticated"}
+    creds = {"email": "new-patient@example.test", "password": " synthetic-password "}
+    signed_in = {"access_token": "synthetic-access-token", "user": user}
+    auth_paths: list[str] = []
+
+    def supabase(request: httpx.Request) -> httpx.Response:
+        auth_paths.append(request.url.path)
+        if request.url.path == "/auth/v1/signup":
+            assert json.loads(request.content) == creds
+            assert dict(request.url.params) == ({"redirect_to": redirect_url} if redirect_url else {})
+            return httpx.Response(200, json=user if confirm_email else signed_in)
+        if request.url.path == "/auth/v1/token":
+            assert json.loads(request.content) == creds
+            return httpx.Response(200, json=signed_in)
+        assert request.url.path == "/auth/v1/user"
+        assert request.headers["Authorization"] == "Bearer synthetic-access-token"
+        return httpx.Response(200, json=user)
+
+    settings = Settings(
+        auth_mode="supabase",
+        supabase_url="https://example.test",
+        supabase_anon_key="synthetic-publishable-key",
+        supabase_auth_redirect_url=redirect_url,
+    )
+    app = create_app(
+        settings=settings,
+        repo=BackendStateRepository(tmp_path / "backend.db"),
+        audio_storage=PrivateAudioStorage(tmp_path / "audio"),
+    )
+    auth = SupabaseAuth(settings, transport=httpx.MockTransport(supabase))
+    app.dependency_overrides[get_supabase_auth] = lambda: auth
+    api = CaresaarApiClient(
+        base_url="https://phone-backend.example.test",
+        transport=_TestClientBridgeTransport(TestClient(app)),
+    )
+    phone = PatientSetupPresenter(api, tmp_path / "phone")
+
+    assert phone.sign_up(**creds) is None
+    assert phone.signed_in is not confirm_email
+    if confirm_email:
+        assert auth_paths == ["/auth/v1/signup"]
+        with pytest.raises(ClientError) as rejected:
+            phone.set_up_profile("Test patient", "en")
+        assert rejected.value.kind == ErrorKind.UNAUTHORIZED
+        assert phone.sign_in(**creds) is None
+    created = phone.set_up_profile("Test patient", "en")
+    assert created.patient is not None
+    assert api.get_primary_patient() is not None
 
 
 def test_full_end_to_end_journey_ack_and_unconfirmed_escalation(tmp_path: Path) -> None:

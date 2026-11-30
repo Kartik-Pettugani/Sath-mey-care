@@ -16,6 +16,7 @@ from caresaar_api.controllers.reminder_controller import ReminderController
 from caresaar_api.middleware.error_handler import register_exception_handlers
 from caresaar_api.middleware.request_context import RequestContextMiddleware
 from caresaar_api.repositories.consultation_repo import BackendStateRepository
+from caresaar_api.routes.account import router as account_router
 from caresaar_api.routes.caregivers import router as caregivers_router
 from caresaar_api.routes.consultations import router as consultations_router
 from caresaar_api.routes.health import router as health_router
@@ -127,6 +128,7 @@ def create_app(
 
     register_exception_handlers(app)
     app.include_router(health_router)
+    app.include_router(account_router)
     app.include_router(consultations_router)
     app.include_router(prescriptions_router)
     app.include_router(medications_router)

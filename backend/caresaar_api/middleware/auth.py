@@ -13,6 +13,7 @@ from typing import Annotated, Any
 from fastapi import Depends, Header, HTTPException, status
 
 from caresaar_api.config.settings import Settings, get_settings
+from caresaar_api.services.supabase_auth import SupabaseAuth, get_supabase_auth
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,8 @@ def verify_hs256_jwt(token: str, secret: str, now_ts: int | None = None) -> dict
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid bearer token.") from exc
 
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid bearer token.")
     if header.get("alg") != "HS256":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unsupported JWT algorithm.")
 
@@ -68,8 +71,9 @@ def verify_hs256_jwt(token: str, secret: str, now_ts: int | None = None) -> dict
     return dict(payload)
 
 
-def require_authenticated_actor(
+async def require_authenticated_actor(
     settings: Annotated[Settings, Depends(get_settings)],
+    supabase_auth: Annotated[SupabaseAuth, Depends(get_supabase_auth)],
     authorization: str | None = Header(default=None),
     x_dev_user_id: str | None = Header(default=None),
 ) -> AuthenticatedActor:
@@ -97,6 +101,11 @@ def require_authenticated_actor(
             detail="Missing Authorization Bearer token.",
         )
     token = authorization[7:].strip()
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token.")
+    if supabase_auth.configured:
+        user = await supabase_auth.get_user(token)
+        return AuthenticatedActor(user_id=str(user.id), auth_mode="supabase", role=user.role)
     claims = verify_hs256_jwt(token, settings.supabase_jwt_secret)
     return AuthenticatedActor(
         user_id=str(claims["sub"]),
