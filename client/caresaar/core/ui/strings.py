@@ -9,6 +9,9 @@ Lang = Literal["en", "hi"]
 STRINGS: dict[Lang, dict[str, str]] = {
     "en": {
         "app_title": "Caresaar Care Companion",
+        "app_name": "Caresaar",
+        "care_routine": "Your care routine",
+        "medicine_schedules": "Medicine schedules",
         "nav_onboarding": "Profile & Caregiver",
         "nav_home": "Home",
         "nav_recording": "Record Consultation",
@@ -77,6 +80,9 @@ STRINGS: dict[Lang, dict[str, str]] = {
     },
     "hi": {
         "app_title": "केयरसार साथी",
+        "app_name": "केयरसार",
+        "care_routine": "आपकी देखभाल की दिनचर्या",
+        "medicine_schedules": "दवा की समय-सारणी",
         "nav_onboarding": "प्रोफ़ाइल और देखभालकर्ता",
         "nav_home": "मुख्य स्क्रीन",
         "nav_recording": "परामर्श रिकॉर्ड करें",

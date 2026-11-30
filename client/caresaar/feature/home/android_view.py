@@ -12,8 +12,8 @@ import flet as ft
 
 from caresaar.core.error.errors import ClientError, ErrorKind
 from caresaar.core.network.api_client import CaresaarApiClient
+from caresaar.core.ui.android import THEME, android_theme, body, button, heading, panel, status
 from caresaar.core.ui.strings import get_strings
-from caresaar.core.ui.theme import DEFAULT_THEME
 from caresaar.data.local.database import LocalDatabase
 from caresaar.feature.home.presenter import HomePresenter, HomeSummary
 from caresaar.feature.medicines.presenter import MedicinesPresenter
@@ -27,10 +27,9 @@ from caresaar.feature.prescriptionreview.presenter import PrescriptionReviewPres
 
 
 async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None = None) -> None:
-    theme = DEFAULT_THEME
     page.theme_mode = ft.ThemeMode.LIGHT
-    page.theme = ft.Theme(color_scheme_seed=theme.accent)
-    page.bgcolor = theme.bg_primary
+    page.theme = android_theme()
+    page.bgcolor = THEME.bg_primary
     page.padding = 0
 
     origin = load_backend_origin()
@@ -49,124 +48,92 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
     review_id: str | None = None
     review_error = False
     content = ft.Column(
-        spacing=20,
+        spacing=22,
         scroll=ft.ScrollMode.AUTO,
         horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
     )
-    email = ft.TextField(keyboard_type=ft.KeyboardType.EMAIL, max_length=254)
+    email = ft.TextField(
+        keyboard_type=ft.KeyboardType.EMAIL, max_length=254,
+        autocorrect=False, enable_suggestions=False,
+    )
     password = ft.TextField(password=True, can_reveal_password=True, max_length=256)
     confirm_password = ft.TextField(password=True, can_reveal_password=True, max_length=256)
     name = ft.TextField(max_length=120, capitalization=ft.TextCapitalization.WORDS)
 
     def render() -> None:
         strings = get_strings(language)
-        title = strings["app_title"]
-        page.title = title
+        page.title = strings["app_title"]
+        page.locale_configuration = ft.LocaleConfiguration(
+            supported_locales=[ft.Locale("en", "IN"), ft.Locale("hi", "IN")],
+            current_locale=ft.Locale(language, "IN"),
+        )
         if review_view is not None:
             content.controls = [review_view.control]
             page.update()
             return
         content.controls = [
-            ft.Text(title, size=28, weight=ft.FontWeight.BOLD, color=theme.fg_primary),
-            ft.OutlinedButton(
-                "हिन्दी" if language == "en" else "English",
-                height=theme.button_min_height_px,
-                disabled=busy,
-                on_click=change_language,
-            ),
+            ft.Row(
+                [
+                    ft.Text(strings["app_name"], size=22, weight=ft.FontWeight.W_600,
+                            color=THEME.accent, expand=True),
+                    button("हिन्दी" if language == "en" else "English", change_language, disabled=busy),
+                ],
+                spacing=12,
+            )
         ]
         signed_in = bool(setup and setup.signed_in)
         if setting_up:
+            account_action = "create_account" if creating_account else "sign_in"
+            screen_title = "set_up_profile" if signed_in else account_action
+            content.controls.append(heading(strings[screen_title]))
             if setup is None:
                 message = "local_data_unavailable" if origin else "sign_in_unavailable"
-                content.controls.append(ft.Text(strings[message], size=18, color=theme.error_fg))
+                content.controls.append(status(strings[message], error=True))
             else:
-                account_action = "create_account" if creating_account else "sign_in"
-                heading = "set_up_profile" if signed_in else account_action
-                content.controls.append(ft.Text(strings[heading], size=22, weight=ft.FontWeight.BOLD))
                 email.label = strings["email_label"]
                 password.label = strings["password_label"]
                 confirm_password.label = strings["confirm_password"]
                 name.label = strings["patient_name_label"]
                 for field in (email, password, confirm_password, name):
                     field.disabled = busy
-                content.controls.extend([name] if signed_in else [email, password])
+                form: list[ft.Control] = [name] if signed_in else [email, password]
                 if creating_account and not signed_in:
-                    content.controls.append(confirm_password)
+                    form.append(confirm_password)
+                if notice:
+                    form.insert(0, status(strings[notice]))
+                if feedback:
+                    form.append(status(strings[feedback], error=True))
                 submit_label = "save_profile" if signed_in else account_action
-                content.controls.append(
-                    ft.FilledButton(
-                        strings["working"] if busy else strings[submit_label],
-                        height=theme.button_min_height_px,
-                        disabled=busy,
-                        on_click=submit,
-                    )
-                )
+                if busy:
+                    form.append(status(strings["working"]))
+                form.append(button(strings[submit_label], submit, primary=True, disabled=busy))
+                content.controls.append(panel(form))
                 if not signed_in:
                     switch_label = "back_to_sign_in" if creating_account else "create_account"
-                    content.controls.append(
-                        ft.OutlinedButton(
-                            strings[switch_label],
-                            height=theme.button_min_height_px,
-                            disabled=busy,
-                            on_click=switch_account_mode,
-                        )
-                    )
-            if notice:
-                content.controls.append(
-                    ft.Semantics(content=ft.Text(strings[notice], size=18), live_region=True)
-                )
-            if feedback:
-                content.controls.append(
-                    ft.Semantics(
-                        content=ft.Text(strings[feedback], size=18, color=theme.error_fg),
-                        live_region=True,
-                    )
-                )
+                    content.controls.append(button(strings[switch_label], switch_account_mode, disabled=busy))
         else:
             profile = summary.patient if summary else None
-            details: list[ft.Control] = [
-                ft.Text(strings["nav_home"], size=22, weight=ft.FontWeight.BOLD),
-                ft.Text(profile.display_name if profile else strings["no_local_profile"], size=18),
-            ]
-            if summary is not None:
-                schedule_count = summary.active_schedule_count
-                details.append(
-                    ft.Text(
-                        strings["local_schedule_count"].format(count=schedule_count)
-                        if schedule_count
-                        else strings["no_approved_schedules"],
-                        size=18,
-                        color=theme.fg_muted,
-                    )
+            content.controls.append(heading(strings["care_routine"]))
+            if profile and summary:
+                count = summary.active_schedule_count
+                schedule_message = (
+                    strings["local_schedule_count"].format(count=count)
+                    if count else strings["no_approved_schedules"]
                 )
-            content.controls.append(
-                ft.Container(
-                    content=ft.Column(controls=details, spacing=12),
-                    padding=20,
-                    bgcolor=theme.bg_card,
-                    border_radius=16,
-                )
-            )
+                content.controls.extend([
+                    body(profile.display_name),
+                    panel([heading(strings["medicine_schedules"], level=2), body(schedule_message)]),
+                ])
+            else:
+                content.controls.append(panel([
+                    body(strings["no_local_profile"]),
+                    button(strings["sign_in"], open_setup, primary=True),
+                ]))
             if review_error:
-                content.controls.append(ft.Text(strings["local_data_unavailable"], size=18))
-            if not signed_in:
-                content.controls.append(
-                    ft.FilledButton(
-                        strings["set_up_profile"],
-                        height=theme.button_min_height_px,
-                        on_click=open_setup,
-                    )
-                )
+                content.controls.append(status(strings["local_data_unavailable"], error=True))
         if signed_in or setting_up:
-            content.controls.append(
-                ft.OutlinedButton(
-                    strings["sign_out" if signed_in else "back"],
-                    height=theme.button_min_height_px,
-                    disabled=busy,
-                    on_click=back_or_sign_out,
-                )
-            )
+            label = strings["sign_out" if signed_in else "back"]
+            content.controls.append(button(label, back_or_sign_out, disabled=busy))
         page.update()
 
     async def change_language() -> None:
@@ -311,6 +278,16 @@ async def show_home(page: ft.Page, *, on_schedules_saved: SchedulesSaved | None 
         summary = None
         render()
 
-    page.add(ft.SafeArea(content, expand=True, minimum_padding=24))
+    name.on_submit = submit
+    confirm_password.on_submit = submit
+    page.add(ft.SafeArea(
+        ft.Container(
+            content=ft.Container(content=content, width=600),
+            alignment=ft.Alignment.TOP_CENTER,
+            expand=True,
+        ),
+        expand=True,
+        minimum_padding=ft.Padding(left=18, top=16, right=18, bottom=24),
+    ))
     page.on_route_change = route_changed
     apply_route(page.route)
