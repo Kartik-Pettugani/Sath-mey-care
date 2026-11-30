@@ -65,6 +65,12 @@ Flet prompts for the Flutter SDK, JDK, and Android SDK on the first build. The A
 
 On WSL, Windows `adb.exe` can install the APK on a phone connected to Windows. Use the APK's Windows path from `wslpath -w client/build/apk/caresaar.apk`.
 
+### Android prescription review handoff
+
+After saving a reviewed transcript, the recording flow opens `await page.push_route(prescription_review_route(consultation_id))`. Import `prescription_review_route` from `caresaar.feature.prescriptionreview.android_view` and pass the consultation UUID returned by the API. The signed-in Android shell mounts the review using that account's private SQLite database.
+
+The reminder integration can pass an async `on_schedules_saved(schedule_ids)` handler to `show_home`. The handler receives a tuple of schedule IDs only after the approval response and the SQLite transaction succeed. The approval screen supports fixed daily times and requires the user to review a start date and inclusive last day. It can fill the last day from an explicitly extracted duration once the user enters a start date.
+
 ## Database migrations
 
 Supabase PostgreSQL migrations live in [supabase/migrations/0001_initial_schema.sql](supabase/migrations/0001_initial_schema.sql) and include Row Level Security (RLS) policies scoping records to the owning patient user or linked caregiver user. Apply this SQL file in your Supabase SQL Editor before enabling cloud sync. Profile setup currently saves to the backend's SQLite database and the phone.
